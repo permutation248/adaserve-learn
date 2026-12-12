@@ -1,0 +1,7 @@
+{
+  "source_repository": "https://github.com/flexflow/flexflow-serve",
+  "source_commit": "7f07ba2bf98c505c86dd4c1bacb6384454fa37a5",
+  "artifact_repository": "https://github.com/zikun-li/AdaServe-Artifact-Evaluation",
+  "artifact_commit": "dbae1c30319f70c73b0f512ba2e5710003382786",
+  "previous_directory": "/root/autodl-tmp/ai-infra/repos/AdaServe-Artifact-Evaluation/adaserve"
+}

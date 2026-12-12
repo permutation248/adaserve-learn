@@ -1,0 +1,38 @@
+{
+  "rapids-cmake": {
+    "url": "https://github.com/rapidsai/rapids-cmake.git",
+    "commit": "312909127cf0fe96e178f0ffa754908f58d489a3"
+  },
+  "cuco": {
+    "url": "https://github.com/NVIDIA/cuCollections.git",
+    "commit": "d3477661d771e0d6fd22259bf6dd6f8c64a7401c"
+  },
+  "fmt": {
+    "url": "https://github.com/fmtlib/fmt.git",
+    "commit": "0c9fce2ffefecfdce794e1859584e25877b7b592"
+  },
+  "rmm": {
+    "url": "https://github.com/rapidsai/rmm.git",
+    "commit": "afe0a3336397b17a96bb703e82f3b6365ee7c41e"
+  },
+  "spdlog": {
+    "url": "https://github.com/gabime/spdlog.git",
+    "commit": "27cb4c76708608465c413f6d0e6b8d99a4d84302"
+  },
+  "nvtx3": {
+    "url": "https://github.com/NVIDIA/NVTX.git",
+    "commit": "e170594ac7cf1dac584da473d4ca9301087090c1"
+  },
+  "CCCL": {
+    "url": "https://github.com/NVIDIA/cccl.git",
+    "commit": "e21d607157218540cd7c45461213fb96adf720b7"
+  },
+  "cutlass": {
+    "url": "https://github.com/NVIDIA/cutlass.git",
+    "commit": "fc9ebc645b63f3a6bc80aaefde5c063fb72110d6"
+  },
+  "CPM_0.40.0.cmake": {
+    "url": "https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.40.0/CPM.cmake",
+    "sha256": "7b354f3a5976c4626c876850c93944e52c83ec59a159ae5de5be7983f0e17a2a"
+  }
+}

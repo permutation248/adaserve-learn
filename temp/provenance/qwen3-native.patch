@@ -1,0 +1,1025 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 978d84d..5ca3375 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -212,6 +212,16 @@ if(NOT BUILD_LEGION_ONLY)
+ 
+   set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/build/install)
+   find_package(raft)
++  # Keep the RAFT-provided CCCL headers consistent; CUDA 12.1's bundled
++  # libcudacxx must not shadow the newer CCCL version required by RAFT 24.10.
++  # FindCUDA puts CUDA_INCLUDE_DIRS before target include directories; put
++  # these two consistent CCCL paths in nvcc flags as well, ahead of that list.
++  list(APPEND FF_NVCC_FLAGS
++    -I${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/build/install/include/rapids/libcudacxx
++    -I${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/build/install/include/rapids)
++  list(PREPEND FLEXFLOW_INCLUDE_DIRS
++    ${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/build/install/include/rapids/libcudacxx
++    ${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/build/install/include/rapids)
+   list(APPEND FLEXFLOW_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/deps/raft/cpp/include)
+ 
+   list(APPEND FLEXFLOW_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/deps/flashinfer/include)
+diff --git a/include/flexflow/model.h b/include/flexflow/model.h
+index bd3640c..cafd7a4 100644
+--- a/include/flexflow/model.h
++++ b/include/flexflow/model.h
+@@ -800,7 +800,8 @@ public:
+       float scaling_factor = 1.0f,
+       bool qk_prod_scaling = true,
+       bool position_bias = false,
+-      char const *name = NULL);
++      char const *name = NULL,
++      float qk_norm_eps = 0.0f);
+   Tensor inc_multiquery_self_attention_verify(
+       Tensor const input,
+       int embed_dim,
+@@ -819,7 +820,8 @@ public:
+       float scaling_factor = 1.0f,
+       bool qk_prod_scaling = true,
+       bool position_bias = false,
+-      char const *name = NULL);
++      char const *name = NULL,
++      float qk_norm_eps = 0.0f);
+   // ========================================
+   // Inference APIs
+   // ========================================
+diff --git a/include/flexflow/ops/inc_multihead_self_attention.h b/include/flexflow/ops/inc_multihead_self_attention.h
+index c8dc7de..adb9467 100644
+--- a/include/flexflow/ops/inc_multihead_self_attention.h
++++ b/include/flexflow/ops/inc_multihead_self_attention.h
+@@ -137,6 +137,8 @@ public:
+ 
+ class IncMultiHeadSelfAttentionMeta : public OpMeta {
+ public:
++  float qk_norm_eps = 0.0f;
++  size_t qk_norm_weight_offset = 0;
+   IncMultiHeadSelfAttentionMeta(FFHandler handler,
+                                 IncMultiHeadSelfAttention const *attn,
+                                 GenericTensorAccessorR const &weight,
+diff --git a/include/flexflow/ops/kernels/qk_head_norm.cuh b/include/flexflow/ops/kernels/qk_head_norm.cuh
+new file mode 100644
+index 0000000..72c6e60
+--- /dev/null
++++ b/include/flexflow/ops/kernels/qk_head_norm.cuh
+@@ -0,0 +1,89 @@
++#pragma once
++
++#include "flexflow/ops/inc_multihead_self_attention.h"
++#include "flexflow/utils/cuda_helper.h"
++
++namespace FlexFlow {
++namespace Kernels {
++namespace QKHeadNorm {
++
++inline void check_stage(char const *stage) {
++  cudaError_t const status = cudaPeekAtLastError();
++  if (status != cudaSuccess) {
++    fprintf(stderr, "Native attention CUDA error at %s: %s\n",
++            stage, cudaGetErrorString(status));
++  }
++  checkCUDA(status);
++}
++
++// Qwen3 normalizes each Q/K head independently and shares one learned scale
++// vector across heads. QKV is token-major; V must remain unchanged. As in HF,
++// accumulate in FP32, cast the normalized value back, then multiply the scale.
++template <typename DT>
++__global__ void normalize_heads(DT *qkv,
++                                DT const *q_scale,
++                                DT const *k_scale,
++                                int q_heads,
++                                int kv_heads,
++                                int head_dim,
++                                float epsilon) {
++  __shared__ float squared[256];
++  int const head = blockIdx.x % (q_heads + kv_heads);
++  int const token = blockIdx.x / (q_heads + kv_heads);
++  int const element = threadIdx.x;
++  size_t const offset =
++      (size_t(token) * (q_heads + 2 * kv_heads) + head) * head_dim;
++  float const value = element < head_dim ? float(qkv[offset + element]) : 0.0f;
++  squared[element] = value * value;
++  __syncthreads();
++  for (int stride = 128; stride > 0; stride /= 2) {
++    if (element < stride) {
++      squared[element] += squared[element + stride];
++    }
++    __syncthreads();
++  }
++  if (element < head_dim) {
++    DT const normalized = DT(value * rsqrtf(squared[0] / head_dim + epsilon));
++    DT const *scale = head < q_heads ? q_scale : k_scale;
++    qkv[offset + element] = DT(float(normalized) * float(scale[element]));
++  }
++}
++
++template <typename DT>
++inline void apply(IncMultiHeadSelfAttentionMeta const *m,
++                   BatchConfig const *bc,
++                   DT const *packed_weights,
++                   cudaStream_t stream) {
++  if (m->qk_norm_eps <= 0.0f || bc->num_active_tokens() == 0) {
++    return;
++  }
++  assert(m->qk_dim > 0 && m->qk_dim <= 256);
++  cudaError_t const prior_status = cudaPeekAtLastError();
++  if (prior_status != cudaSuccess) {
++    fprintf(stderr, "QK norm prior CUDA error: %s\n", cudaGetErrorString(prior_status));
++  }
++  checkCUDA(prior_status);
++  DT const *q_scale = packed_weights + m->qk_norm_weight_offset;
++  DT const *k_scale = q_scale + m->qk_dim;
++  normalize_heads<<<bc->num_active_tokens() * (m->num_q_heads + m->num_kv_heads),
++                    256,
++                    0,
++                    stream>>>(static_cast<DT *>(m->devQKVProjArray),
++                              q_scale,
++                              k_scale,
++                              m->num_q_heads,
++                              m->num_kv_heads,
++                              m->qk_dim,
++                              m->qk_norm_eps);
++  cudaError_t const launch_status = cudaGetLastError();
++  if (launch_status != cudaSuccess) {
++    fprintf(stderr, "QK norm launch CUDA error: %s; tokens=%d q=%d kv=%d dim=%d\n",
++            cudaGetErrorString(launch_status), bc->num_active_tokens(),
++            m->num_q_heads, m->num_kv_heads, m->qk_dim);
++  }
++  checkCUDA(launch_status);
++}
++
++} // namespace QKHeadNorm
++} // namespace Kernels
++} // namespace FlexFlow
+diff --git a/include/flexflow/ops/spec_inc_multihead_self_attention.h b/include/flexflow/ops/spec_inc_multihead_self_attention.h
+index 70ed718..02fd09d 100644
+--- a/include/flexflow/ops/spec_inc_multihead_self_attention.h
++++ b/include/flexflow/ops/spec_inc_multihead_self_attention.h
+@@ -43,7 +43,8 @@ public:
+                                 bool _position_bias,
+                                 bool allocate_weights,
+                                 int _tensor_parallelism_degree,
+-                                char const *name);
++                                char const *name,
++                                float qk_norm_eps = 0.0f);
+   SpecIncMultiHeadSelfAttention(FFModel &model,
+                                 ParallelTensor const _input,
+                                 ParallelTensor const _weight,
+@@ -63,7 +64,8 @@ public:
+                                 bool _position_bias,
+                                 bool allocate_weights,
+                                 int _tensor_parallelism_degree,
+-                                char const *name);
++                                char const *name,
++                                float qk_norm_eps = 0.0f);
+   SpecIncMultiHeadSelfAttention(FFModel &model,
+                                 SpecIncMultiHeadSelfAttention const &other,
+                                 ParallelTensor const input,
+@@ -121,6 +123,7 @@ public:
+ public:
+   int num_q_heads, num_kv_heads, tensor_parallelism_degree;
+   float dropout, scaling_factor;
++  float qk_norm_eps = 0.0f;
+   bool qkv_bias;
+   bool final_bias, add_zero_attn, scaling_query, qk_prod_scaling, position_bias;
+   RotaryEmbeddingMeta rotary_embedding_meta;
+diff --git a/include/flexflow/ops/spec_inc_multihead_self_attention_params.h b/include/flexflow/ops/spec_inc_multihead_self_attention_params.h
+index 6c43c92..12cd3ba 100644
+--- a/include/flexflow/ops/spec_inc_multihead_self_attention_params.h
++++ b/include/flexflow/ops/spec_inc_multihead_self_attention_params.h
+@@ -12,6 +12,7 @@ struct SpecIncMultiHeadSelfAttentionParams {
+   int embed_dim, num_q_heads, num_kv_heads, kdim, vdim,
+       tensor_parallelism_degree;
+   float dropout, scaling_factor;
++  float qk_norm_eps = 0.0f;
+   bool qkv_bias, final_bias, add_zero_attn, scaling_query, qk_prod_scaling,
+       position_bias;
+   RotaryEmbeddingMeta rotary_embedding_meta;
+diff --git a/include/flexflow/ops/tree_inc_multihead_self_attention.h b/include/flexflow/ops/tree_inc_multihead_self_attention.h
+index 3edf4db..76f0012 100644
+--- a/include/flexflow/ops/tree_inc_multihead_self_attention.h
++++ b/include/flexflow/ops/tree_inc_multihead_self_attention.h
+@@ -45,7 +45,8 @@ public:
+                                 DataType _quantization_type,
+                                 bool _offload,
+                                 int _tensor_parallelism_degree,
+-                                char const *name);
++                                char const *name,
++                                float qk_norm_eps = 0.0f);
+   TreeIncMultiHeadSelfAttention(FFModel &model,
+                                 ParallelTensor const _input,
+                                 ParallelTensor const _weight,
+@@ -67,7 +68,8 @@ public:
+                                 DataType _quantization_type,
+                                 bool _offload,
+                                 int _tensor_parallelism_degree,
+-                                char const *name);
++                                char const *name,
++                                float qk_norm_eps = 0.0f);
+   TreeIncMultiHeadSelfAttention(FFModel &model,
+                                 TreeIncMultiHeadSelfAttention const &other,
+                                 ParallelTensor const input,
+@@ -123,6 +125,7 @@ public:
+ public:
+   int num_q_heads, num_kv_heads, tensor_parallelism_degree;
+   float dropout, scaling_factor;
++  float qk_norm_eps = 0.0f;
+   bool qkv_bias;
+   bool final_bias, add_zero_attn, scaling_query, qk_prod_scaling, position_bias;
+   RotaryEmbeddingMeta rotary_embedding_meta;
+diff --git a/include/flexflow/ops/tree_inc_multihead_self_attention_params.h b/include/flexflow/ops/tree_inc_multihead_self_attention_params.h
+index 3906210..96ca915 100644
+--- a/include/flexflow/ops/tree_inc_multihead_self_attention_params.h
++++ b/include/flexflow/ops/tree_inc_multihead_self_attention_params.h
+@@ -12,6 +12,7 @@ struct TreeIncMultiHeadSelfAttentionParams {
+   int embed_dim, num_q_heads, kdim, vdim, num_kv_heads,
+       tensor_parallelism_degree;
+   float dropout, scaling_factor;
++  float qk_norm_eps = 0.0f;
+   bool qkv_bias, final_bias, add_zero_attn, scaling_query, qk_prod_scaling,
+       position_bias;
+   RotaryEmbeddingMeta rotary_embedding_meta;
+diff --git a/inference/models/llama.cc b/inference/models/llama.cc
+index 34973d4..3a5e078 100644
+--- a/inference/models/llama.cc
++++ b/inference/models/llama.cc
+@@ -101,8 +101,8 @@ void LLAMA::create_llama_model(FFModel &ff,
+             llama_config.hidden_size,
+             llama_config.num_attention_heads,
+             llama_config.num_key_value_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
++            llama_config.head_dim,
++            llama_config.head_dim,
+             0.0f,     /*dropout*/
+             qkv_bias, /*qkv_bias*/
+             false,    /*final_bias*/
+@@ -115,7 +115,8 @@ void LLAMA::create_llama_model(FFModel &ff,
+             true,  /*qk_prod_scaling*/
+             false, /*position_bias*/
+             std::string("layers." + std::to_string(i) + ".self_attn")
+-                .c_str() /*name*/
++                .c_str(), /*name*/
++            llama_config.qk_norm ? llama_config.rms_norm_eps : 0.0f
+         );
+         break;
+       }
+@@ -125,8 +126,8 @@ void LLAMA::create_llama_model(FFModel &ff,
+             llama_config.hidden_size,
+             llama_config.num_attention_heads,
+             llama_config.num_key_value_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
++            llama_config.head_dim,
++            llama_config.head_dim,
+             0.0f,     /*dropout*/
+             qkv_bias, /*qkv_bias*/
+             false,    /*final_bias*/
+@@ -139,18 +140,21 @@ void LLAMA::create_llama_model(FFModel &ff,
+             true,  /*qk_prod_scaling*/
+             false, /*position_bias*/
+             std::string("layers." + std::to_string(i) + ".self_attn")
+-                .c_str() /*name*/
++                .c_str(), /*name*/
++            llama_config.qk_norm ? llama_config.rms_norm_eps : 0.0f
+         );
+         break;
+       }
+       case INC_DECODING_MODE: {
++        assert(!llama_config.qk_norm &&
++               "Qwen3 adapter currently supports draft and tree-verify modes");
+         mha = ff.groupquery_self_attention(
+             att_norm,
+             llama_config.hidden_size,
+             llama_config.num_attention_heads,
+             llama_config.num_key_value_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
+-            llama_config.hidden_size / llama_config.num_attention_heads,
++            llama_config.head_dim,
++            llama_config.head_dim,
+             0.0f,     /*dropout*/
+             qkv_bias, /*qkv_bias*/
+             false,    /*final_bias*/
+@@ -269,7 +273,7 @@ void LLAMA::create_llama_model(FFModel &ff,
+       llama_config.num_attention_heads,
+       llama_config.num_key_value_heads,
+       llama_config.hidden_size,
+-      llama_config.hidden_size / llama_config.num_attention_heads,
++      llama_config.head_dim,
+       ff.config.tensor_parallelism_degree,
+       use_full_precision);
+ 
+diff --git a/inference/models/llama.h b/inference/models/llama.h
+index 1a7d055..08a4649 100644
+--- a/inference/models/llama.h
++++ b/inference/models/llama.h
+@@ -42,6 +42,8 @@ public:
+             num_key_value_heads = num_attention_heads;
+           }
+           hidden_size = model_config["hidden_size"];
++          head_dim = model_config.value("head_dim", hidden_size / num_attention_heads);
++          qk_norm = model_config.value("model_type", std::string()) == "qwen3";
+           rms_norm_eps = model_config["rms_norm_eps"];
+           intermediate_size = model_config["intermediate_size"];
+           rotary_embedding_meta.apply_rotary_embedding = true;
+@@ -86,6 +88,8 @@ public:
+       std::cout << "\tnum_key_value_heads: " << num_key_value_heads
+                 << std::endl;
+       std::cout << "\thidden_size: " << hidden_size << std::endl;
++      std::cout << "\thead_dim: " << head_dim << std::endl;
++      std::cout << "\tqk_norm: " << qk_norm << std::endl;
+       std::cout << "\trms_norm_eps: " << rms_norm_eps << std::endl;
+       std::cout << "\tintermediate_size: " << intermediate_size << std::endl;
+       std::cout << "\trotary_embedding_meta: " << rotary_embedding_meta
+@@ -98,7 +102,8 @@ public:
+     // int max_seq_len, max_num_tokens;
+     int k_of_arg_topk;
+     int num_hidden_layers, vocab_size, num_attention_heads, num_key_value_heads,
+-        hidden_size, intermediate_size;
++        hidden_size, intermediate_size, head_dim;
++    bool qk_norm = false;
+     float rms_norm_eps;
+     RotaryEmbeddingMeta rotary_embedding_meta;
+   };
+diff --git a/inference/spec_infer/spec_infer.cc b/inference/spec_infer/spec_infer.cc
+index c0f8c15..29f692c 100644
+--- a/inference/spec_infer/spec_infer.cc
++++ b/inference/spec_infer/spec_infer.cc
+@@ -310,7 +310,7 @@ bool is_qwen(FilePaths const &file_paths, ModelMeta const &model_metadata) {
+ 
+   auto architectures = llm_model_config["architectures"];
+   for (auto const &str : architectures) {
+-    if (str == "Qwen2ForCausalLM") {
++    if (str == "Qwen2ForCausalLM" || str == "Qwen3ForCausalLM") {
+       return true;
+     }
+   }
+@@ -356,7 +356,8 @@ void get_model_meta(FilePaths &file_paths,
+   auto architectures = llm_model_config["architectures"];
+   for (auto const &str : architectures) {
+     if (str == "LlamaForCausalLM" || str == "LLaMAForCausalLM" ||
+-        str == "MistralForCausalLM" || str == "Qwen2ForCausalLM") {
++        str == "MistralForCausalLM" || str == "Qwen2ForCausalLM" ||
++        str == "Qwen3ForCausalLM") {
+       model_metadata.llm_model_type = ModelType::LLAMA;
+       if (str == "Qwen2ForCausalLM") {
+         model_metadata.qkv_bias = true;
+@@ -421,7 +422,8 @@ void get_model_meta(FilePaths &file_paths,
+     auto architectures = ssm_model_config["architectures"];
+     for (auto const &str : architectures) {
+       if (str == "LlamaForCausalLM" || str == "LLaMAForCausalLM" ||
+-          str == "MistralForCausalLM" || str == "Qwen2ForCausalLM") {
++          str == "MistralForCausalLM" || str == "Qwen2ForCausalLM" ||
++        str == "Qwen3ForCausalLM") {
+         ssm_model_type = ModelType::LLAMA;
+         break;
+       } else if (str == "OPTForCausalLM") {
+@@ -587,8 +589,9 @@ void FlexFlow::top_level_task(Task const *task,
+   rm->set_max_tree_width(max_tree_width);
+   rm->set_verbose(verbose);
+ 
++  // Qwen2.5-Instruct generation_config declares both im_end (151645) and
++  // endoftext (151643). Keep config.eos_token_id and include endoftext too.
+   if (qwen) {
+-    model_metadata.eos_token_ids.clear();
+     model_metadata.eos_token_ids.push_back(model_metadata.bos_token_id);
+   }
+   rm->register_tokenizer(model_metadata.llm_model_type,
+@@ -778,6 +781,18 @@ void FlexFlow::top_level_task(Task const *task,
+       assert(false && "No prompt or trace file provided.");
+     }
+ 
++    // Smoke audit: persist the actual completed requests, without changing inference.
++    if (!file_paths.output_file_path.empty()) {
++      json smoke_results = json::array();
++      for (auto const &r : results) {
++        smoke_results.push_back({{"guid", r.guid}, {"input_text", r.input_text},
++          {"output_text", r.output_text}, {"input_tokens", r.input_tokens},
++          {"output_tokens", r.output_tokens}, {"slo_ratio", r.slo_ratio},
++          {"emission_time_ms", r.emission_time_ms}, {"decoding_steps", r.decoding_steps}});
++      }
++      std::ofstream out(file_paths.output_file_path + ".json");
++      out << smoke_results.dump(2) << std::endl;
++    }
+     // output generation results as json
+     if (!emission_file_path.empty()) {
+       json output_json;
+diff --git a/src/ops/spec_inc_multihead_self_attention.cc b/src/ops/spec_inc_multihead_self_attention.cc
+index 8fb446e..717e00a 100644
+--- a/src/ops/spec_inc_multihead_self_attention.cc
++++ b/src/ops/spec_inc_multihead_self_attention.cc
+@@ -108,10 +108,12 @@ Tensor FFModel::spec_inc_multiquery_self_attention(
+     float scaling_factor,
+     bool qk_prod_scaling,
+     bool position_bias,
+-    char const *name) {
++    char const *name,
++    float qk_norm_eps) {
+   if (data_type == DT_NONE) {
+     data_type = input->data_type;
+   }
++  assert(qk_norm_eps == 0.0f || config.tensor_parallelism_degree == 1);
+   Layer *li = nullptr;
+   int weight_num = (qkv_bias || final_bias) ? 2 : 1;
+   if (data_type != input->data_type) {
+@@ -152,7 +154,8 @@ Tensor FFModel::spec_inc_multiquery_self_attention(
+   int vParas = v_dim * hidden_size;
+   int oParas = o_dim * (v_dim > 0 ? v_dim : hidden_size);
+   int weight_size = qParas * num_q_heads + kParas * num_kv_heads +
+-                    vParas * num_kv_heads + oParas * num_q_heads;
++                    vParas * num_kv_heads + oParas * num_q_heads +
++                    (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+   {
+     int dims[1] = {weight_size};
+     li->weights[0] = create_weight_legion_ordering(1,
+@@ -185,6 +188,7 @@ Tensor FFModel::spec_inc_multiquery_self_attention(
+   li->add_int_property("final_bias", final_bias);
+   li->add_int_property("add_zero_attn", add_zero_attn);
+   li->add_float_property("dropout", dropout);
++  li->add_float_property("qk_norm_eps", qk_norm_eps);
+   li->add_int_property("apply_rotary_embedding",
+                        rotary_embedding_meta.apply_rotary_embedding);
+   li->add_float_property("rope_theta", rotary_embedding_meta.rope_theta);
+@@ -223,8 +227,9 @@ Op *SpecIncMultiHeadSelfAttention::create_operator_from_layer(
+   int kdim = value;
+   layer->get_int_property("vdim", value);
+   int vdim = value;
+-  float dropout;
++  float dropout, qk_norm_eps;
+   layer->get_float_property("dropout", dropout);
++  layer->get_float_property("qk_norm_eps", qk_norm_eps);
+   layer->get_int_property("qkv_bias", value);
+   bool qkv_bias = (bool)value;
+   layer->get_int_property("final_bias", value);
+@@ -273,7 +278,7 @@ Op *SpecIncMultiHeadSelfAttention::create_operator_from_layer(
+                                            position_bias,
+                                            false /*allocate_weights*/,
+                                            tensor_parallelism_degree,
+-                                           layer->name);
++                                           layer->name, qk_norm_eps);
+ }
+ 
+ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+@@ -296,7 +301,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+     bool _position_bias,
+     bool allocate_weights,
+     int _tensor_parallelism_degree,
+-    char const *name)
++    char const *name,
++    float _qk_norm_eps)
+     // Initializer* _bias_initializer)
+     : Op(model,
+          OP_SPEC_INC_MULTIHEAD_SELF_ATTENTION,
+@@ -315,7 +321,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+       kvSeqLength(_input->dims[1].size), scaling_query(_scaling_query),
+       scaling_factor(_scaling_factor), qk_prod_scaling(_qk_prod_scaling),
+       position_bias(_position_bias),
+-      tensor_parallelism_degree(_tensor_parallelism_degree) {
++      tensor_parallelism_degree(_tensor_parallelism_degree),
++      qk_norm_eps(_qk_norm_eps) {
+   // overwrite layer_guid
+   layer_guid = _layer_guid;
+ 
+@@ -342,7 +349,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+     dims[0].size = dims[0].degree;
+     dims[1] = inputs[0]->dims[num_dims - 1];
+     dims[1].size = this->num_q_heads * (qParas + oParas) +
+-                   this->num_kv_heads * (kParas + vParas);
++                   this->num_kv_heads * (kParas + vParas) +
++                   (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+     dims[1].is_replica_dim = false;
+     int seed = std::rand();
+     Initializer *initializer = new GlorotUniform(seed);
+@@ -399,7 +407,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+     bool _position_bias,
+     bool allocate_weights,
+     int _tensor_parallelism_degree,
+-    char const *name)
++    char const *name,
++    float _qk_norm_eps)
+     // Initializer* _bias_initializer)
+     : Op(model,
+          OP_SPEC_INC_MULTIHEAD_SELF_ATTENTION,
+@@ -419,7 +428,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+       kvSeqLength(_input->dims[1].size), scaling_query(_scaling_query),
+       scaling_factor(_scaling_factor), qk_prod_scaling(_qk_prod_scaling),
+       position_bias(_position_bias),
+-      tensor_parallelism_degree(_tensor_parallelism_degree)
++      tensor_parallelism_degree(_tensor_parallelism_degree),
++      qk_norm_eps(_qk_norm_eps)
+ // bias_initializer(_bias_initializer)
+ {
+   numOutputs = 1;
+@@ -445,7 +455,8 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+     dims[0].size = dims[0].degree;
+     dims[1] = inputs[0]->dims[num_dims - 1];
+     dims[1].size = this->num_q_heads * (qParas + oParas) +
+-                   this->num_kv_heads * (kParas + vParas);
++                   this->num_kv_heads * (kParas + vParas) +
++                   (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+     dims[1].is_replica_dim = false;
+     // dims[2].size = qParas + kParas + vParas + oParas;
+     int seed = std::rand();
+@@ -510,7 +521,7 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+                                     other.position_bias,
+                                     allocate_weights,
+                                     other.tensor_parallelism_degree,
+-                                    other.name) {}
++                                    other.name, other.qk_norm_eps) {}
+ 
+ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+     FFModel &model,
+@@ -537,7 +548,7 @@ SpecIncMultiHeadSelfAttention::SpecIncMultiHeadSelfAttention(
+                                     params.position_bias,
+                                     allocate_weights,
+                                     params.tensor_parallelism_degree,
+-                                    params.name) {}
++                                    params.name, params.qk_norm_eps) {}
+ 
+ void SpecIncMultiHeadSelfAttention::init_inference(
+     FFModel const &ff,
+@@ -851,7 +862,8 @@ bool SpecIncMultiHeadSelfAttention::measure_operator_cost(
+ 
+ bool operator==(SpecIncMultiHeadSelfAttentionParams const &lhs,
+                 SpecIncMultiHeadSelfAttentionParams const &rhs) {
+-  return lhs.layer_guid == rhs.layer_guid && lhs.embed_dim == rhs.embed_dim &&
++  return lhs.qk_norm_eps == rhs.qk_norm_eps &&
++         lhs.layer_guid == rhs.layer_guid && lhs.embed_dim == rhs.embed_dim &&
+          lhs.num_q_heads == rhs.num_q_heads && lhs.kdim == rhs.kdim &&
+          lhs.vdim == rhs.vdim && lhs.dropout == rhs.dropout &&
+          lhs.qkv_bias == rhs.qkv_bias && lhs.final_bias == rhs.final_bias &&
+@@ -885,6 +897,7 @@ SpecIncMultiHeadSelfAttentionParams
+   params.kdim = this->qk_dim;
+   params.vdim = this->v_dim;
+   params.dropout = this->dropout;
++  params.qk_norm_eps = this->qk_norm_eps;
+   params.qkv_bias = this->qkv_bias;
+   params.final_bias = this->final_bias;
+   params.add_zero_attn = this->add_zero_attn;
+@@ -914,6 +927,7 @@ size_t hash<FlexFlow::SpecIncMultiHeadSelfAttentionParams>::operator()(
+   hash_combine(key, params.kdim);
+   hash_combine(key, params.vdim);
+   hash_combine(key, params.dropout);
++  hash_combine(key, params.qk_norm_eps);
+   hash_combine(key, params.qkv_bias);
+   hash_combine(key, params.final_bias);
+   hash_combine(key, params.add_zero_attn);
+diff --git a/src/ops/spec_inc_multihead_self_attention.cu b/src/ops/spec_inc_multihead_self_attention.cu
+index 7d2e034..86cee44 100644
+--- a/src/ops/spec_inc_multihead_self_attention.cu
++++ b/src/ops/spec_inc_multihead_self_attention.cu
+@@ -20,6 +20,7 @@
+ #include "flexflow/ops/kernels/inc_multihead_self_attention_kernels.h"
+ #include "flexflow/ops/kernels/inc_multihead_self_attention_utils.cuh"
+ #include "flexflow/ops/spec_inc_multihead_self_attention.h"
++#include "flexflow/ops/kernels/qk_head_norm.cuh"
+ #include "flexflow/utils/cuda_helper.h"
+ 
+ #include <sstream>
+@@ -203,6 +204,7 @@ void inference_kernel(SpecIncMultiHeadSelfAttentionMeta *m,
+                       DT *output_ptr,
+                       DT const *bias_ptr,
+                       cudaStream_t stream) {
++  Kernels::QKHeadNorm::check_stage("draft entry before QKV");
+   // phase 1: Compute QKV Projections of the batch
+   compute_qkv(m,
+               bc,
+@@ -213,6 +215,8 @@ void inference_kernel(SpecIncMultiHeadSelfAttentionMeta *m,
+               bias_ptr,
+               stream);
+ 
++  Kernels::QKHeadNorm::apply(m, bc, weight_ptr, stream);
++
+   // phase 3: Take care of the batch
+   {
+     // Apply pos-encoding to the batch
+@@ -357,6 +361,14 @@ SpecIncMultiHeadSelfAttentionMeta::SpecIncMultiHeadSelfAttentionMeta(
+   checkCUDA(get_legion_stream(&stream));
+   checkCUDNN(cudnnSetStream(handler.dnn, stream));
+ 
++  qk_norm_eps = attn->qk_norm_eps;
++  if (qk_norm_eps > 0.0f) {
++    assert(attn->tensor_parallelism_degree == 1);
++    assert(!offload && quantization_type == DT_NONE);
++    qk_norm_weight_offset = weightSize / data_type_size(attn->data_type);
++    weightSize += 2 * qk_dim * data_type_size(attn->data_type);
++  }
++
+   // set attention constants
+   handler.tree_search_attention_metadata->set_enabled(true);
+   handler.tree_search_attention_metadata->set_num_q_heads(num_q_heads);
+diff --git a/src/ops/tree_inc_multihead_self_attention.cc b/src/ops/tree_inc_multihead_self_attention.cc
+index 57ceaa5..a726c9b 100644
+--- a/src/ops/tree_inc_multihead_self_attention.cc
++++ b/src/ops/tree_inc_multihead_self_attention.cc
+@@ -110,12 +110,14 @@ Tensor FFModel::inc_multiquery_self_attention_verify(
+     float scaling_factor,
+     bool qk_prod_scaling,
+     bool position_bias,
+-    char const *name) {
++    char const *name,
++    float qk_norm_eps) {
+   if (data_type == DT_NONE) {
+     data_type = input->data_type;
+   }
+   DataType quantization_type = cpu_offload ? config.quantization_type : DT_NONE;
+   bool offload = cpu_offload;
++  assert(qk_norm_eps == 0.0f || config.tensor_parallelism_degree == 1);
+   Layer *li = nullptr;
+   int weight_num = (qkv_bias || final_bias) ? 2 : 1;
+   if (data_type != input->data_type) {
+@@ -157,7 +159,8 @@ Tensor FFModel::inc_multiquery_self_attention_verify(
+   int oParas = o_dim * (v_dim > 0 ? v_dim : hidden_size);
+   int one_head_size = qParas + kParas + vParas + oParas;
+   int weight_size = qParas * num_q_heads + kParas * num_kv_heads +
+-                    vParas * num_kv_heads + oParas * num_q_heads;
++                    vParas * num_kv_heads + oParas * num_q_heads +
++                    (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+   {
+     // compress the weight size if quantization.
+     if (quantization_type != DT_NONE) {
+@@ -197,6 +200,7 @@ Tensor FFModel::inc_multiquery_self_attention_verify(
+   li->add_int_property("final_bias", final_bias);
+   li->add_int_property("add_zero_attn", add_zero_attn);
+   li->add_float_property("dropout", dropout);
++  li->add_float_property("qk_norm_eps", qk_norm_eps);
+   li->add_int_property("apply_rotary_embedding",
+                        rotary_embedding_meta.apply_rotary_embedding);
+   li->add_float_property("rope_theta", rotary_embedding_meta.rope_theta);
+@@ -235,8 +239,9 @@ Op *TreeIncMultiHeadSelfAttention::create_operator_from_layer(
+   int kdim = value;
+   layer->get_int_property("vdim", value);
+   int vdim = value;
+-  float dropout;
++  float dropout, qk_norm_eps;
+   layer->get_float_property("dropout", dropout);
++  layer->get_float_property("qk_norm_eps", qk_norm_eps);
+   layer->get_int_property("qkv_bias", value);
+   bool qkv_bias = (bool)value;
+   layer->get_int_property("final_bias", value);
+@@ -289,7 +294,7 @@ Op *TreeIncMultiHeadSelfAttention::create_operator_from_layer(
+                                            quantization_type,
+                                            offload,
+                                            tensor_parallelism_degree,
+-                                           layer->name);
++                                           layer->name, qk_norm_eps);
+ }
+ 
+ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+@@ -314,7 +319,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+     DataType _quantization_type,
+     bool _offload,
+     int _tensor_parallelism_degree,
+-    char const *name)
++    char const *name,
++    float _qk_norm_eps)
+     // Initializer* _bias_initializer)
+     : Op(model,
+          OP_TREE_INC_MULTIHEAD_SELF_ATTENTION,
+@@ -333,7 +339,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+       kvSeqLength(_input->dims[1].size), scaling_query(_scaling_query),
+       scaling_factor(_scaling_factor), qk_prod_scaling(_qk_prod_scaling),
+       position_bias(_position_bias), quantization_type(_quantization_type),
+-      offload(_offload), tensor_parallelism_degree(_tensor_parallelism_degree) {
++      offload(_offload), tensor_parallelism_degree(_tensor_parallelism_degree),
++      qk_norm_eps(_qk_norm_eps) {
+   // overwrite layer_guid
+   layer_guid = _layer_guid;
+ 
+@@ -360,7 +367,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+     dims[0].size = dims[0].degree;
+     dims[1] = inputs[0]->dims[num_dims - 1];
+     dims[1].size = this->num_q_heads * (qParas + oParas) +
+-                   this->num_kv_heads * (kParas + vParas);
++                   this->num_kv_heads * (kParas + vParas) +
++                   (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+     dims[1].is_replica_dim = false;
+     // dims[2].size = qParas + kParas + vParas + oParas;
+     if (quantization_type != DT_NONE) {
+@@ -427,7 +435,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+     DataType _quantization_type,
+     bool _offload,
+     int _tensor_parallelism_degree,
+-    char const *name)
++    char const *name,
++    float _qk_norm_eps)
+     // Initializer* _bias_initializer)
+     : Op(model,
+          OP_TREE_INC_MULTIHEAD_SELF_ATTENTION,
+@@ -447,7 +456,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+       kvSeqLength(_input->dims[1].size), scaling_query(_scaling_query),
+       scaling_factor(_scaling_factor), qk_prod_scaling(_qk_prod_scaling),
+       position_bias(_position_bias), quantization_type(_quantization_type),
+-      offload(_offload), tensor_parallelism_degree(_tensor_parallelism_degree)
++      offload(_offload), tensor_parallelism_degree(_tensor_parallelism_degree),
++      qk_norm_eps(_qk_norm_eps)
+ // bias_initializer(_bias_initializer)
+ {
+   numOutputs = 1;
+@@ -473,7 +483,8 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+     dims[0].size = dims[0].degree;
+     dims[1] = inputs[0]->dims[num_dims - 1];
+     dims[1].size = this->num_q_heads * (qParas + oParas) +
+-                   this->num_kv_heads * (kParas + vParas);
++                   this->num_kv_heads * (kParas + vParas) +
++                   (qk_norm_eps > 0.0f ? 2 * qk_dim : 0);
+     dims[1].is_replica_dim = false;
+     // dims[2].size = qParas + kParas + vParas + oParas;
+     if (quantization_type != DT_NONE) {
+@@ -545,7 +556,7 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+                                     other.quantization_type,
+                                     other.offload,
+                                     other.tensor_parallelism_degree,
+-                                    other.name) {}
++                                    other.name, other.qk_norm_eps) {}
+ 
+ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+     FFModel &model,
+@@ -574,7 +585,7 @@ TreeIncMultiHeadSelfAttention::TreeIncMultiHeadSelfAttention(
+                                     params.quantization_type,
+                                     params.offload,
+                                     params.tensor_parallelism_degree,
+-                                    params.name) {}
++                                    params.name, params.qk_norm_eps) {}
+ 
+ void TreeIncMultiHeadSelfAttention::init_inference(
+     FFModel const &ff,
+@@ -907,7 +918,8 @@ bool TreeIncMultiHeadSelfAttention::measure_operator_cost(
+ 
+ bool operator==(TreeIncMultiHeadSelfAttentionParams const &lhs,
+                 TreeIncMultiHeadSelfAttentionParams const &rhs) {
+-  return lhs.layer_guid == rhs.layer_guid && lhs.embed_dim == rhs.embed_dim &&
++  return lhs.qk_norm_eps == rhs.qk_norm_eps &&
++         lhs.layer_guid == rhs.layer_guid && lhs.embed_dim == rhs.embed_dim &&
+          lhs.num_q_heads == rhs.num_q_heads && lhs.kdim == rhs.kdim &&
+          lhs.vdim == rhs.vdim && lhs.dropout == rhs.dropout &&
+          lhs.qkv_bias == rhs.qkv_bias && lhs.final_bias == rhs.final_bias &&
+@@ -941,6 +953,7 @@ TreeIncMultiHeadSelfAttentionParams
+   params.kdim = this->qk_dim;
+   params.vdim = this->v_dim;
+   params.dropout = this->dropout;
++  params.qk_norm_eps = this->qk_norm_eps;
+   params.qkv_bias = this->qkv_bias;
+   params.final_bias = this->final_bias;
+   params.add_zero_attn = this->add_zero_attn;
+@@ -969,6 +982,7 @@ size_t hash<FlexFlow::TreeIncMultiHeadSelfAttentionParams>::operator()(
+   hash_combine(key, params.kdim);
+   hash_combine(key, params.vdim);
+   hash_combine(key, params.dropout);
++  hash_combine(key, params.qk_norm_eps);
+   hash_combine(key, params.qkv_bias);
+   hash_combine(key, params.final_bias);
+   hash_combine(key, params.add_zero_attn);
+diff --git a/src/ops/tree_inc_multihead_self_attention.cu b/src/ops/tree_inc_multihead_self_attention.cu
+index 74baa21..46dfed8 100644
+--- a/src/ops/tree_inc_multihead_self_attention.cu
++++ b/src/ops/tree_inc_multihead_self_attention.cu
+@@ -20,6 +20,7 @@
+ #include "flexflow/ops/kernels/inc_multihead_self_attention_kernels.h"
+ #include "flexflow/ops/kernels/inc_multihead_self_attention_utils.cuh"
+ #include "flexflow/ops/tree_inc_multihead_self_attention.h"
++#include "flexflow/ops/kernels/qk_head_norm.cuh"
+ #include "flexflow/utils/cuda_helper.h"
+ 
+ #include <sstream>
+@@ -114,6 +115,9 @@ void commit_tokens(TreeIncMultiHeadSelfAttentionMeta const *m,
+       round_up_pages(BatchConfig::max_sequence_length() +
+                      BatchConfig::max_spec_tree_token_num());
+   int const num_requests = bc->num_active_requests();
++  if (num_requests == 0 || bc->num_tokens_to_commit == 0) {
++    return;
++  }
+   int parallelism = m->num_kv_heads * m->qk_dim * num_requests;
+   commit_tokens_kernel<<<GET_BLOCKS(parallelism),
+                          min(CUDA_NUM_THREADS, parallelism),
+@@ -344,7 +348,9 @@ void inference_kernel(TreeIncMultiHeadSelfAttentionMeta *m,
+   // std::cout << "tokens to be committed: " << bc->num_tokens_to_commit <<
+   // "\n";
+ 
++  Kernels::QKHeadNorm::check_stage("tree entry before commit");
+   commit_tokens(m, bc, stream);
++  Kernels::QKHeadNorm::check_stage("tree after commit");
+ 
+   //   cudaEventRecord(t_end, stream);
+   //   checkCUDA(cudaEventSynchronize(t_end));
+@@ -380,6 +386,8 @@ void inference_kernel(TreeIncMultiHeadSelfAttentionMeta *m,
+               bias_ptr,
+               stream);
+ 
++  Kernels::QKHeadNorm::apply(m, bc, weight_ptr, stream);
++
+   apply_pos_encoding_to_tokens_in_batch(
+       m, bc, static_cast<DT *>(m->devQKVProjArray), stream);
+ 
+@@ -618,6 +626,14 @@ TreeIncMultiHeadSelfAttentionMeta::TreeIncMultiHeadSelfAttentionMeta(
+   checkCUDA(get_legion_stream(&stream));
+   checkCUDNN(cudnnSetStream(handler.dnn, stream));
+ 
++  qk_norm_eps = attn->qk_norm_eps;
++  if (qk_norm_eps > 0.0f) {
++    assert(attn->tensor_parallelism_degree == 1);
++    assert(!offload && quantization_type == DT_NONE);
++    qk_norm_weight_offset = weightSize / data_type_size(attn->data_type);
++    weightSize += 2 * qk_dim * data_type_size(attn->data_type);
++  }
++
+   // set attention constants
+   handler.tree_verify_attention_metadata->set_enabled(true);
+   handler.tree_verify_attention_metadata->set_num_q_heads(num_q_heads);
+diff --git a/src/runtime/file_loader.cc b/src/runtime/file_loader.cc
+index d6f14ef..7db0b05 100644
+--- a/src/runtime/file_loader.cc
++++ b/src/runtime/file_loader.cc
+@@ -267,6 +267,20 @@ void load_attention_weights_v2(DT *ptr,
+ 
+     assert(data_index == qo_weight_file_size);
+   }
++  size_t projection_volume = q_size + k_size + v_size + o_size;
++  if (volume != projection_volume) {
++    assert(tensor_parallelism_degree == 1 &&
++           volume == projection_volume + 2 * head_dim);
++    size_t offset = projection_volume;
++    for (auto const &suffix : {".q_norm.weight", ".k_norm.weight"}) {
++      std::string path = join_path({weights_folder, layer_name + suffix});
++      std::ifstream in(path, std::ios::in | std::ios::binary);
++      assert(in.good() && "Qwen3 Q/K norm weight missing");
++      in.read(reinterpret_cast<char *>(ptr + offset), head_dim * sizeof(DT));
++      assert(in.gcount() == head_dim * sizeof(DT));
++      offset += head_dim;
++    }
++  }
+ }
+ 
+ template <typename DT>
+diff --git a/src/runtime/graph.cc b/src/runtime/graph.cc
+index b237776..025e33f 100644
+--- a/src/runtime/graph.cc
++++ b/src/runtime/graph.cc
+@@ -2366,6 +2366,7 @@ GraphOptimalViewSerialized
+         sez.serialize(attn->qk_dim);
+         sez.serialize(attn->v_dim);
+         sez.serialize(attn->dropout);
++        sez.serialize(attn->qk_norm_eps);
+         sez.serialize(attn->qkv_bias);
+         sez.serialize(attn->final_bias);
+         sez.serialize(attn->add_zero_attn);
+@@ -2400,6 +2401,7 @@ GraphOptimalViewSerialized
+         sez.serialize(attn->qk_dim);
+         sez.serialize(attn->v_dim);
+         sez.serialize(attn->dropout);
++        sez.serialize(attn->qk_norm_eps);
+         sez.serialize(attn->qkv_bias);
+         sez.serialize(attn->final_bias);
+         sez.serialize(attn->add_zero_attn);
+@@ -2900,7 +2902,7 @@ void FFModel::deserialize_graph_optimal_view(
+         assert(num_inputs == 1);
+         int embed_dim, num_q_heads, k_dim, v_dim, num_kv_heads,
+             tensor_parallelism_degree;
+-        float dropout, scaling_factor;
++        float dropout, scaling_factor, qk_norm_eps;
+         bool qkv_bias, final_bias, add_zero_attn, apply_rotary_embedding,
+             scaling_query, qk_prod_scaling, position_bias;
+         RotaryEmbeddingMeta rotary_embedding_meta;
+@@ -2914,6 +2916,7 @@ void FFModel::deserialize_graph_optimal_view(
+         dez.deserialize(k_dim);
+         dez.deserialize(v_dim);
+         dez.deserialize(dropout);
++        dez.deserialize(qk_norm_eps);
+         dez.deserialize(qkv_bias);
+         dez.deserialize(final_bias);
+         dez.deserialize(add_zero_attn);
+@@ -2945,6 +2948,7 @@ void FFModel::deserialize_graph_optimal_view(
+         params.kdim = k_dim;
+         params.vdim = v_dim;
+         params.dropout = dropout;
++        params.qk_norm_eps = qk_norm_eps;
+         params.qkv_bias = qkv_bias;
+         params.final_bias = final_bias;
+         params.add_zero_attn = add_zero_attn;
+@@ -2965,7 +2969,7 @@ void FFModel::deserialize_graph_optimal_view(
+         assert(num_inputs == 1);
+         int embed_dim, num_q_heads, k_dim, v_dim, num_kv_heads,
+             tensor_parallelism_degree;
+-        float dropout, scaling_factor;
++        float dropout, scaling_factor, qk_norm_eps;
+         bool qkv_bias, final_bias, add_zero_attn, scaling_query,
+             qk_prod_scaling, offload, position_bias;
+         RotaryEmbeddingMeta rotary_embedding_meta;
+@@ -2980,6 +2984,7 @@ void FFModel::deserialize_graph_optimal_view(
+         dez.deserialize(k_dim);
+         dez.deserialize(v_dim);
+         dez.deserialize(dropout);
++        dez.deserialize(qk_norm_eps);
+         dez.deserialize(qkv_bias);
+         dez.deserialize(final_bias);
+         dez.deserialize(add_zero_attn);
+@@ -3013,6 +3018,7 @@ void FFModel::deserialize_graph_optimal_view(
+         params.kdim = k_dim;
+         params.vdim = v_dim;
+         params.dropout = dropout;
++        params.qk_norm_eps = qk_norm_eps;
+         params.qkv_bias = qkv_bias;
+         params.final_bias = final_bias;
+         params.add_zero_attn = add_zero_attn;
+diff --git a/src/runtime/request_manager.cc b/src/runtime/request_manager.cc
+index 7ae1d8b..bea5d77 100644
+--- a/src/runtime/request_manager.cc
++++ b/src/runtime/request_manager.cc
+@@ -1082,6 +1082,12 @@ void RequestManager::request_complete_clean_up(int batch_index) {
+     //     std::vector<int>(bos_it, eos_it);
+   }
+ 
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "request_complete"},
++    {"guid", guid}, {"output_tokens", request_generation_results[guid].output_tokens.size()},
++    {"llm_steps", profiling_requests[guid].llm_decoding_steps},
++    {"ssm_steps", profiling_requests[guid].ssm_decoding_steps},
++    {"eos", !request.tokens.empty() && is_eos_token(request.tokens.back())},
++    {"slo_attained", request.attained}}).dump() << std::endl;
+   trigger_request_completion_future(guid);
+ 
+   std::string output = this->tokenizer_->Decode(request.tokens);
+@@ -2427,6 +2433,10 @@ bool RequestManager::is_eos_token(TokenId token_id) {
+ 
+ void RequestManager::update_llm_verify_results(
+     InferenceResult const &llm_verify_result) {
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "target_verify"},
++    {"active_requests", num_available_requests},
++    {"tokens", profiling.tokens_in_verification_per_step.empty() ? 0 : profiling.tokens_in_verification_per_step.back()},
++    {"elapsed_ms", (Realm::Clock::current_time_in_microseconds() - profiling.llm_step_start) * 1e-3}}).dump() << std::endl;
+   // Compare the results returned from the LLM and compare them with the
+   // SSM's speculative token tree. For the greedy construction of the
+   // speculative token tree, we can simply compare LLM's sample result at each
+@@ -2493,6 +2503,8 @@ void RequestManager::update_llm_verify_results(
+     bool attained =
+         request.decode_latency_ms <= get_request_expected_latency(request);
+ 
++    if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "verified_tokens"},
++      {"guid", guid}, {"committed_tokens", request.committed_tokens.size()}}).dump() << std::endl;
+     // Initialize the token tree for the request
+     init_token_tree(guid);
+     assert(!request.committed_tokens.empty() &&
+@@ -2577,6 +2589,8 @@ void RequestManager::update_llm_verify_results(
+ 
+ bool RequestManager::update_ssm_inference_results(
+     InferenceResult const &ssm_inference_result) {
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "draft_speculate"},
++    {"step", current_ssm_step}, {"active_requests", num_available_requests}}).dump() << std::endl;
+   // This function returns true if no tokens are added to the token tree,
+   // which indicates that the ssm inference phase is done.
+   assert(current_ssm_step >= 1 &&
+@@ -4244,6 +4258,9 @@ void RequestManager::add_tokens_to_spec_token_tree_old_version(
+ */
+ 
+ int RequestManager::prune_token_tree(int budget, int batch_size) {
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "select_tree"},
++    {"budget", budget}, {"batch_size", batch_size},
++    {"active_requests", num_available_requests}}).dump() << std::endl;
+   // Each reqeust has at least one token
+   budget -= (num_available_requests - prefilling_requests.size());
+   assert(budget >= 0);
+@@ -4541,7 +4558,11 @@ void RequestManager::add_tokens_toward_slo(RequestGuid guid,
+                                            int &budget,
+                                            double num_tokens_to_decode,
+                                            int num_req_with_slo) {
++  int const smoke_budget_before_slo = budget;
+   Request &request = all_requests[guid];
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "allocate_slo"},
++    {"guid", guid}, {"budget", budget}, {"needed_tokens", num_tokens_to_decode},
++    {"slo_ms", get_slo_constraint(request)}}).dump() << std::endl;
+ 
+   // The root is already included
+   // In function add_root_to_spec_token_tree
+@@ -4579,6 +4600,8 @@ void RequestManager::add_tokens_toward_slo(RequestGuid guid,
+     budget--;
+     max_token_toward_slo--;
+   }
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "slo_selected"},
++    {"guid", guid}, {"selected_tokens", smoke_budget_before_slo - budget}}).dump() << std::endl;
+ }
+ 
+ void RequestManager::add_tokens_equal(RequestGuid guid, int max_tokens_usage) {
+@@ -4653,6 +4676,8 @@ void RequestManager::add_tokens_toward_memory_occupancy(int budget) {
+ */
+ 
+ void RequestManager::add_tokens_toward_goodput(int &budget) {
++  if (verbose) std::cout << "[ADASERVE_EVENT] " << json({{"event", "allocate_goodput"},
++    {"remaining_budget", budget}}).dump() << std::endl;
+   // This is a helper data structure to store help the pruning of the token
+   // trees across different requests.
+   std::vector<std::tuple<std::shared_ptr<TokenTreeNode>, double, RequestGuid>>
+diff --git a/src/runtime/request_manager.cu b/src/runtime/request_manager.cu
+index f57dcf8..7408153 100644
+--- a/src/runtime/request_manager.cu
++++ b/src/runtime/request_manager.cu
+@@ -261,6 +261,11 @@ void update_custom_mask(BatchConfig const *batch_config,
+       parallelism += (q_len * kv_len + 7) / 8;
+     }
+   }
++  if (parallelism == 0) {
++    // Empty batches have no mask bytes; CUDA forbids a zero-sized launch.
++    std::cerr << "[ADASERVE_CUDA_GUARD] skipped empty custom-mask launch" << std::endl;
++    return;
++  }
+   update_custom_mask_kernel<<<GET_BLOCKS(parallelism),
+                               min(CUDA_NUM_THREADS, parallelism),
+                               0,

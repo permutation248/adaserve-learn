@@ -1,0 +1,130 @@
+{
+  "validated_at": "2026-12-12T10:14:13+08:00",
+  "project_root": "/root/autodl-tmp/adaserve",
+  "run_directory": "/root/autodl-tmp/adaserve/temp/runs/20261212T021219.877240Z-isolated-migration-121c05ed",
+  "machine_status": "passed",
+  "target_model": "Qwen/Qwen3-8B",
+  "draft_model": "Qwen/Qwen3-0.6B",
+  "final_checks": {
+    "exit_zero": true,
+    "three_outputs_and_unique_guids": true,
+    "requests_match_exact_trace_slo_and_token_ids": true,
+    "nonempty_generated_tokens": true,
+    "all_core_stages_observed": true,
+    "three_completed_requests_exactly_once": true,
+    "each_request_has_draft_and_target_steps": true,
+    "slo_selection_chose_real_tokens": true,
+    "each_request_has_slo_selection": true,
+    "each_request_has_verified_commit": true,
+    "at_least_one_draft_token_accepted": true,
+    "clean_native_shutdown": true,
+    "qwen3_8b_greedy_reference_match": true,
+    "model_config_is_qwen3_8b": true,
+    "no_malformed_events": true,
+    "completion_token_counts_match": true,
+    "no_eos_left_in_native_outputs": true,
+    "termination_matches_stage_policy": true,
+    "slo_outcomes_are_boolean": true
+  },
+  "event_counts": {
+    "select_tree": 193,
+    "allocate_goodput": 193,
+    "target_verify": 193,
+    "draft_speculate": 385,
+    "allocate_slo": 294,
+    "slo_selected": 294,
+    "verified_tokens": 294,
+    "request_complete": 3
+  },
+  "output_token_counts": [
+    82,
+    47,
+    221
+  ],
+  "all_eos": true,
+  "slo": {
+    "attained_requests": 1,
+    "completed_requests": 3,
+    "attainment_rate": 0.3333333333333333,
+    "required_to_pass": false,
+    "interpretation": "SLO execution is checked; SLO satisfaction is an observed result, not a pass condition."
+  },
+  "process_seconds_including_loading": {
+    "reference": 33.75740495324135,
+    "calibration": 34.31081409752369,
+    "final": 40.96810780465603
+  },
+  "fresh_huggingface_reference": {
+    "passed": true,
+    "generated_tokens_including_eos": [
+      785,
+      6722,
+      315,
+      9625,
+      374,
+      12095,
+      13,
+      151645
+    ],
+    "scope": "One short greedy reference on the relocated environment; not full numerical equivalence."
+  },
+  "runtime_isolation": [
+    {
+      "pid": 5509,
+      "executable": "/root/autodl-tmp/adaserve/build/inference/spec_infer/spec_infer",
+      "old_workspace_mappings": []
+    }
+  ],
+  "build_validation": {
+    "shell_syntax_passed": true,
+    "dependency_check_passed": true,
+    "cmake_configure_passed": true,
+    "build_directory": "/root/autodl-tmp/adaserve/temp/build/native",
+    "full_engine_compilation_run": false,
+    "cargo_offline_locked_metadata_passed": true,
+    "cargo_packages": 75,
+    "legacy_build_preserved": true,
+    "source_root": "/root/autodl-tmp/adaserve"
+  },
+  "raw_evidence_sha256": {
+    "final/native.log": "47659557d9d7baca5ecdfc5babc04a6dfc682331990c7edc7ad8ee05dd1f17ae",
+    "final/requests.json": "ce6410224608945a43bef95c08cc288285c95df62580864460cf292a7995ab2a",
+    "final/summary.json": "358cca3bedac095547ecf706771e8b9d82b009fea42ee7556b126f6883c80b0f"
+  },
+  "scope": "Basic native reference, small calibration and three requests after relocation. No paper-scale performance reproduction.",
+  "validator_recheck": {
+    "status": "passed",
+    "kind": "offline_revalidation_of_existing_native_run",
+    "audit_directory": "temp/runs/20261212T021535.311215Z-offline-audit-50223cae",
+    "source_run": "temp/runs/20261212T021219.877240Z-isolated-migration-121c05ed",
+    "gpu_inference_rerun": false,
+    "validator_sha256": "0bcaaa1299dae04016fc3a93eec5ba94aa1b037b6d458c124282eb6c3282ddfc",
+    "final_checks_passed": 19,
+    "final_checks_total": 19,
+    "qwen3_8b_identity_verified": true,
+    "calibration_table_matches_source_run": true,
+    "current_core_library_snapshot": {
+      "libflexflow.so.1": {
+        "path": "/root/autodl-tmp/adaserve/build/libflexflow.so.1",
+        "sha256": "1609072e4f992ff5400a08ec73466288c7fb01a08d5fc40edc3a57a787cf8f66"
+      },
+      "liblegion.so.1": {
+        "path": "/root/autodl-tmp/adaserve/build/deps/legion/lib/liblegion.so.1",
+        "sha256": "bd657f6062b19bf2488a97695c8e2d5e4dad3b43b9e48506772f4670aa77bc4e"
+      },
+      "librealm.so.1": {
+        "path": "/root/autodl-tmp/adaserve/build/deps/legion/lib/librealm.so.1",
+        "sha256": "3a5e48b847feb14f4f04707dbdacd7ec1688eeded9ebb4b3899b7d06fc2891ed"
+      }
+    },
+    "snapshot_note": "Hashes describe files at offline audit time; the audit does not rerun inference.",
+    "negative_checks": {
+      "eos_false_rejected": true,
+      "malformed_event_rejected": true
+    },
+    "manual_review": {
+      "status": "not_performed",
+      "passed": null
+    }
+  }
+}

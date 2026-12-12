@@ -1,0 +1,23 @@
+[
+  {
+    "prompt": "<|im_start|>user\nExplain why caching the keys and values of previously processed tokens reduces computation during autoregressive language model decoding. Compare what changes between the prefill stage and the decode stage, and mention one memory cost. Answer in three short sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "input_length": 59,
+    "output_length": 256,
+    "slo_ratio": 0.5,
+    "emission_time_ms": 0.0
+  },
+  {
+    "prompt": "<|im_start|>user\nWrite a concise Python function named clamp that takes three numbers x, low, and high, and returns x restricted to the inclusive interval from low to high. Add one example call and show its expected output. Return only Python code.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "input_length": 58,
+    "output_length": 256,
+    "slo_ratio": 1.0,
+    "emission_time_ms": 0.0
+  },
+  {
+    "prompt": "<|im_start|>user\nAn inference server has one large target language model and one small draft model. Describe the sequence of drafting, selecting candidate tokens, verifying candidates, and accepting tokens. Explain why the target model preserves output correctness. Answer in three numbered points.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "input_length": 59,
+    "output_length": 256,
+    "slo_ratio": 2.0,
+    "emission_time_ms": 0.0
+  }
+]

@@ -1,0 +1,660 @@
+/* Copyright 2023 CMU, Facebook, LANL, MIT, NVIDIA, and Stanford (alphabetical)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#include "flexflow/batch_config.h"
+#include <cassert>
+#if defined(FF_USE_CUDA) || defined(FF_USE_HIP_CUDA)
+#include "cuComplex.h"
+#endif
+#include "flashinfer/pos_enc.cuh"
+#include "flexflow/attention_config.h"
+#include "flexflow/ffconst_utils.h"
+#include "flexflow/ops/inc_multihead_self_attention.h"
+#include "flexflow/ops/kernels/decompress_kernels.h"
+#include "flexflow/ops/kernels/inc_multihead_self_attention_kernels.h"
+#include "flexflow/ops/kernels/inc_multihead_self_attention_utils.cuh"
+#include "flexflow/utils/cuda_helper.h"
+#include <math_constants.h>
+
+namespace FlexFlow {
+
+// declare Legion names
+using Legion::coord_t;
+using Legion::Memory;
+
+using flashinfer::BatchQKApplyLlama31Rotary;
+using flashinfer::BatchQKApplyRotary;
+
+#define WARP_SIZE 32
+
+namespace Kernels {
+namespace IncMultiHeadAttention {
+
+// only used by MPT model. https://arxiv.org/abs/2108.12409
+template <typename DT>
+__global__ void apply_position_bias_qkprd(DT *input_ptr,
+                                          int num_tokens,
+                                          int num_total_tokens,
+                                          int num_heads,
+                                          int global_num_q_heads,
+                                          int shard_id) {
+  CUDA_KERNEL_LOOP(i, num_tokens * num_total_tokens * num_heads) {
+    // get head_idx,
+    int head_idx = i / (num_tokens * num_total_tokens) + (num_heads * shard_id);
+    int position_idx = (i / num_tokens) % num_total_tokens;
+    position_idx = position_idx + 1 - num_total_tokens;
+    // 8 is alibi_bias_max in
+    // https://huggingface.co/mosaicml/mpt-30b/blob/main/config.json
+    float base = (float)(head_idx + 1) * 8 / global_num_q_heads;
+    float slopes = 1.0 / pow(2, base);
+    // if(i == 0){
+    //   printf("see position: %d, %f, %f, %f\n", position_idx, base, slopes,
+    //   position_idx * slopes);
+    // }
+    input_ptr[i] += static_cast<DT>(position_idx * slopes);
+  }
+}
+
+template <typename DT>
+__global__ void apply_proj_bias_w(DT *input_ptr,
+                                  DT const *bias_ptr,
+                                  int num_tokens,
+                                  int qkv_weight_size,
+                                  int o_dim) {
+  CUDA_KERNEL_LOOP(i, num_tokens * o_dim) {
+    int bias_idx = qkv_weight_size + i % o_dim;
+    input_ptr[i] += bias_ptr[bias_idx];
+  }
+}
+
+template <typename DT>
+__global__ void apply_proj_bias_qkv(DT *input_ptr,
+                                    DT const *bias_ptr,
+                                    int shard_id,
+                                    int num_tokens,
+                                    int qk_dim,
+                                    int v_dim,
+                                    int global_num_q_heads,
+                                    int num_q_heads,
+                                    int global_num_kv_heads,
+                                    int num_kv_heads,
+                                    bool scaling_query,
+                                    float scaling_factor) {
+  CUDA_KERNEL_LOOP(
+      i,
+      num_tokens * (qk_dim * num_q_heads + (qk_dim + v_dim) * num_kv_heads)) {
+
+    size_t proj_dim = (qk_dim * num_q_heads + (qk_dim + v_dim) * num_kv_heads);
+    size_t in_token_idx = i % proj_dim;
+
+    size_t local_k_offset = qk_dim * num_q_heads;
+    size_t local_v_offset = local_k_offset + qk_dim * num_kv_heads;
+
+    size_t global_k_offset = qk_dim * global_num_q_heads;
+    size_t global_v_offset = global_k_offset + qk_dim * global_num_kv_heads;
+
+    size_t global_q_head_idx = shard_id * num_q_heads + in_token_idx / qk_dim;
+    size_t global_k_head_idx =
+        shard_id * num_kv_heads + (in_token_idx - local_k_offset) / qk_dim;
+    size_t global_v_head_idx =
+        shard_id * num_kv_heads + (in_token_idx - local_v_offset) / v_dim;
+
+    size_t q_head_offset = in_token_idx % qk_dim;
+    size_t k_head_offset = (in_token_idx - local_k_offset) % qk_dim;
+    size_t v_head_offset = (in_token_idx - local_v_offset) % v_dim;
+
+    size_t qkv_index = in_token_idx < local_k_offset
+                           ? 0
+                           : (in_token_idx < local_v_offset ? 1 : 2);
+
+    input_ptr[i] +=
+        qkv_index == 0
+            ? bias_ptr[global_q_head_idx * qk_dim + q_head_offset]
+            : (qkv_index == 1
+                   ? bias_ptr[global_k_offset + global_k_head_idx * qk_dim +
+                              k_head_offset]
+                   : bias_ptr[global_v_offset + global_v_head_idx * v_dim +
+                              v_head_offset]);
+
+    if (scaling_query && qkv_index == 0) {
+      input_ptr[i] *= scaling_factor;
+    }
+  }
+}
+
+template <typename DT>
+__global__ void scaling_query_kernel(DT *input_ptr,
+                                     int num_tokens,
+                                     float scaling_factor,
+                                     int q_heads_dim,
+                                     int total_heads_dim) {
+  CUDA_KERNEL_LOOP(i, num_tokens * q_heads_dim) {
+    int token_idx = i / q_heads_dim;
+    input_ptr[i % q_heads_dim + token_idx * total_heads_dim] *= scaling_factor;
+  }
+}
+
+template <typename DT>
+void compute_qkv(IncMultiHeadSelfAttentionMeta const *m,
+                 BatchConfig const *bc,
+                 int shard_id,
+                 DT const *input_ptr,
+                 DT const *weight_ptr,
+                 DT *output_ptr,
+                 DT const *bias_ptr,
+                 cudaStream_t stream) {
+
+  checkCUDA(cublasSetStream(m->handle.blas, stream));
+  checkCUDNN(cudnnSetStream(m->handle.dnn, stream));
+  cudaDataType_t cublas_data_type = ff_to_cuda_datatype(m->output_type[0]);
+  //   int device;
+  //   checkCUDA(cudaGetDevice(&device));
+  //   cudaEvent_t t_start, t_end;
+  //   checkCUDA(cudaEventCreate(&t_start));
+  //   checkCUDA(cudaEventCreate(&t_end));
+  //   checkCUDA(cudaEventRecord(t_start, stream));
+
+  // Step 1: Compute QKV projections
+  {
+    DT alpha = 1.0f, beta = 0.0f;
+    // after transpositions
+    int n = bc->num_active_tokens();
+    int k = m->hidden_size;
+    int m_ = m->total_heads_dim;
+    // before transpositions
+    int lda = k, ldb = k, ldc = m_;
+    // matrix A: QKV weights
+    // matrix A's layout: [hidden_size (hidden_dim), num_heads_dim(q+k+v)]
+    // matrix B: input
+    // matrix B's layout: [hidden_size (hidden_dim), num_new_tokens]
+    // matrix C: devQKVProjArray
+    // matrix B's layout: [num_heads_dim(q+k+v), num_new_tokens]
+    m->handle.gemm_engine->gemm_internal(CUBLAS_OP_T,
+                                         CUBLAS_OP_N,
+                                         m_,
+                                         n,
+                                         k,
+                                         alpha,
+                                         weight_ptr,
+                                         lda,
+                                         input_ptr,
+                                         ldb,
+                                         beta,
+                                         output_ptr,
+                                         ldc,
+                                         stream);
+  }
+
+  //   checkCUDA(cudaEventRecord(t_end, stream));
+  //   checkCUDA(cudaEventSynchronize(t_end));
+  //   float elapsed = 0;
+  //   checkCUDA(cudaEventElapsedTime(&elapsed, t_start, t_end));
+  //   cudaEventDestroy(t_start);
+  //   cudaEventDestroy(t_end);
+  //   if (bc->inference_mode == TREE_VERIFY_MODE and device == 0) {
+  //     std::cout << "GEMM time: " << elapsed << " ms\n";
+  //   }
+
+  int num_tokens = bc->num_active_tokens();
+  if (num_tokens == 0) {
+    return;
+  }
+  int parallelism = m->qk_dim * num_tokens * m->num_q_heads;
+
+  // Step 2: apply bias for QKV, or scale the query
+  if (*m->qkv_bias) {
+    parallelism = num_tokens * (m->qk_dim * m->num_q_heads +
+                                (m->qk_dim + m->v_dim) * m->num_kv_heads);
+    apply_proj_bias_qkv<<<GET_BLOCKS(parallelism),
+                          min(CUDA_NUM_THREADS, parallelism),
+                          0,
+                          stream>>>(output_ptr,
+                                    bias_ptr,
+                                    shard_id,
+                                    num_tokens,
+                                    m->qk_dim,
+                                    m->v_dim,
+                                    m->global_num_q_heads,
+                                    m->num_q_heads,
+                                    m->global_num_kv_heads,
+                                    m->num_kv_heads,
+                                    *m->scaling_query,
+                                    m->scaling_factor);
+  } else if (*m->scaling_query) {
+    scaling_query_kernel<<<GET_BLOCKS(parallelism),
+                           min(CUDA_NUM_THREADS, parallelism),
+                           0,
+                           stream>>>(output_ptr,
+                                     num_tokens,
+                                     m->scaling_factor,
+                                     m->qk_dim * m->num_q_heads,
+                                     m->total_heads_dim);
+  }
+}
+
+template <typename DT>
+__global__ void apply_pos_encoding_to_tokens_in_batch_kernel(
+    DT *input_ptr,
+    BatchConfig::PerTokenInfo const *tokenInfos,
+    float rope_theta,
+    bool llama3_rope,
+    float factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    int original_max_position_embeddings,
+    int qk_dim,
+    int num_tokens,
+    int q_heads_dim,
+    int k_heads_dim,
+    int total_heads_dim) {
+  int per_token_size = (q_heads_dim + k_heads_dim) / 2;
+  CUDA_KERNEL_LOOP(i, num_tokens * per_token_size) {
+    // create complex number
+    int token_idx = i / per_token_size;
+    int idx = i % per_token_size;
+    bool q_tensor = idx < q_heads_dim / 2;
+    if (!q_tensor) {
+      idx -= q_heads_dim / 2;
+    }
+    int head_idx = idx / (qk_dim / 2);
+    idx = idx % (qk_dim / 2);
+    int real_part_index = token_idx * total_heads_dim +
+                          (q_tensor ? 0 : q_heads_dim) + head_idx * qk_dim +
+                          idx;
+    int complex_part_index = real_part_index + qk_dim / 2;
+
+    cuFloatComplex cii = {input_ptr[real_part_index],
+                          input_ptr[complex_part_index]};
+
+    // get the freq_cis: shape 1 * (qk_dim/2) = 1 * 64
+    // apply a Cartesian coordinate transformation
+    // multiple with input & /copy back to q/k
+
+    // get position of token
+
+    size_t pos = tokenInfos[token_idx].abs_depth_in_request;
+
+    float freq = pos * (1.0 / pow(rope_theta, (float)2 * idx / qk_dim));
+
+    if (llama3_rope) {
+      float pi = CUDART_PI_F;
+      float wavelen = 2 * pi / freq;
+      float low_freq_wavelen =
+          original_max_position_embeddings / low_freq_factor;
+      float high_freq_wavelen =
+          original_max_position_embeddings / high_freq_factor;
+      if (wavelen < high_freq_wavelen) {
+      } else if (wavelen > low_freq_wavelen) {
+        freq = freq / factor;
+      } else {
+        assert(low_freq_wavelen != high_freq_wavelen);
+        float smooth =
+            (original_max_position_embeddings / wavelen - low_freq_factor) /
+            (high_freq_factor - low_freq_factor);
+        freq = ((1 - smooth) * freq / factor + smooth * freq);
+      }
+    }
+
+    cuFloatComplex complex_pos = {cos(freq), sin(freq)};
+
+    cii = cuCmulf(cii, complex_pos);
+    input_ptr[real_part_index] = cii.x;
+    input_ptr[complex_part_index] = cii.y;
+  }
+}
+
+template <typename DT>
+void apply_pos_encoding_to_tokens_in_batch(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    DT *output_ptr,
+    cudaStream_t stream) {
+  // apply rotary embedding if needed
+  if (!m->rotary_embedding_meta->apply_rotary_embedding) {
+    return;
+  }
+  int num_tokens = bc->num_active_tokens();
+  if (num_tokens == 0) {
+    return;
+  }
+  int q_heads_dim = m->qk_dim * m->num_q_heads;
+  int k_heads_dim = m->qk_dim * m->num_kv_heads;
+  int parallelism = num_tokens * (q_heads_dim + k_heads_dim) / 2;
+  bool llama3_rope = (m->rotary_embedding_meta->rope_type == "llama3");
+  apply_pos_encoding_to_tokens_in_batch_kernel<<<GET_BLOCKS(parallelism),
+                                                 min(CUDA_NUM_THREADS,
+                                                     parallelism),
+                                                 0,
+                                                 stream>>>(
+      output_ptr,
+      m->token_infos,
+      m->rotary_embedding_meta->rope_theta,
+      llama3_rope,
+      m->rotary_embedding_meta->factor,
+      m->rotary_embedding_meta->low_freq_factor,
+      m->rotary_embedding_meta->high_freq_factor,
+      m->rotary_embedding_meta->original_max_position_embeddings,
+      m->qk_dim,
+      num_tokens,
+      q_heads_dim,
+      k_heads_dim,
+      m->total_heads_dim);
+}
+
+template <typename DT>
+__global__ void
+    update_qkv_in_batch_kernel(DT *qkv_proj_array,
+                               half *qTmp_ptr,
+                               half *kvCache_ptr,
+                               BatchConfig::PerTokenInfo const *tokenInfos,
+                               int const max_num_pages,
+                               int num_q_heads,
+                               int num_kv_heads,
+                               int head_dim,
+                               int num_new_tokens) {
+  int const q_heads_dim = num_q_heads * head_dim;
+  int const kv_heads_dim = num_kv_heads * head_dim;
+  int const thread_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int const token_idx = thread_idx / q_heads_dim;
+  int const offset = thread_idx % q_heads_dim;
+  if (token_idx >= num_new_tokens) {
+    return;
+  }
+
+  int const req_idx = tokenInfos[token_idx].request_index;
+  int token_abs_idx = tokenInfos[token_idx].abs_index_in_request;
+
+  size_t from_idx = token_idx * (q_heads_dim + kv_heads_dim * 2);
+  qTmp_ptr[token_idx * q_heads_dim + offset] =
+      static_cast<half>(qkv_proj_array[from_idx + offset]);
+
+  if (offset < kv_heads_dim) {
+    size_t to_k_idx = get_k_entry_offset(
+               req_idx, token_abs_idx, max_num_pages, num_kv_heads, head_dim),
+           to_v_idx = get_v_entry_offset(
+               req_idx, token_abs_idx, max_num_pages, num_kv_heads, head_dim);
+    // key and value cache should be stored interleaved
+    kvCache_ptr[to_k_idx + offset] =
+        static_cast<half>(qkv_proj_array[from_idx + q_heads_dim + offset]);
+    kvCache_ptr[to_v_idx + offset] = static_cast<half>(
+        qkv_proj_array[from_idx + q_heads_dim + kv_heads_dim + offset]);
+  }
+}
+
+template <typename DT>
+void update_qkv_in_batch(IncMultiHeadSelfAttentionMeta const *m,
+                         BatchConfig const *bc,
+                         cudaStream_t stream) {
+  int num_new_tokens = bc->num_active_tokens();
+  if (num_new_tokens == 0) {
+    return;
+  }
+  int parallelism = m->num_q_heads * m->qk_dim * num_new_tokens;
+  int const max_num_pages =
+      round_up_pages(BatchConfig::max_sequence_length() +
+                     BatchConfig::max_spec_tree_token_num());
+  update_qkv_in_batch_kernel<<<GET_BLOCKS(parallelism),
+                               min(CUDA_NUM_THREADS, parallelism),
+                               0,
+                               stream>>>(static_cast<DT *>(m->devQKVProjArray),
+                                         static_cast<half *>(m->queryTmp),
+                                         static_cast<half *>(m->kvCache),
+                                         m->token_infos,
+                                         max_num_pages,
+                                         m->num_q_heads,
+                                         m->num_kv_heads,
+                                         m->qk_dim,
+                                         num_new_tokens);
+}
+
+template <typename DT>
+__global__ void produce_output_kernel(half const *input_ptr,
+                                      DT *output_ptr,
+                                      int parallelism) {
+  CUDA_KERNEL_LOOP(idx, parallelism) {
+    output_ptr[idx] = static_cast<DT>(input_ptr[idx]);
+  }
+}
+
+template <typename DT>
+void produce_output(IncMultiHeadSelfAttentionMeta const *m,
+                    BatchConfig const *bc,
+                    DT *output_ptr,
+                    cudaStream_t stream) {
+  int const num_tokens = bc->num_active_tokens();
+  if (num_tokens == 0) {
+    return;
+  }
+  int parallelism = m->v_dim * m->num_q_heads * num_tokens;
+  produce_output_kernel<<<GET_BLOCKS(parallelism),
+                          min(CUDA_NUM_THREADS, parallelism),
+                          0,
+                          stream>>>(m->outputTmp, output_ptr, parallelism);
+}
+
+template <typename DT>
+void compute_o_prod_bias(IncMultiHeadSelfAttentionMeta const *m,
+                         BatchConfig const *bc,
+                         int shard_id,
+                         DT *output_ptr,
+                         DT const *weight_ptr,
+                         DT const *bias_ptr,
+                         int num_tokens,
+                         cudaStream_t stream) {
+  cudaDataType_t cublas_data_type = ff_to_cuda_datatype(m->output_type[0]);
+  cudnnDataType_t cudnn_data_type = ff_to_cudnn_datatype(m->output_type[0]);
+  assert(data_type_size(m->output_type[0]) == sizeof(DT));
+  // Project to output, save result directly on output tensor
+  {
+    DT alpha = 1.0f, beta = 0.0f;
+    // after transpositions
+    int m_ = m->o_dim;
+    int k = m->v_dim * m->num_q_heads;
+    int n = num_tokens;
+    // before transpositions
+    int lda = k, ldb = k, ldc = m_;
+    // matrix A: output projection weight
+    // matrix A's layout: [v_dim * num_heads, o_dim]
+    DT const *A = weight_ptr + m->hidden_size * m->total_heads_dim;
+    // matrix B: attn heads
+    // matrix B's layout: [v_dim * num_heads, num_new_tokens]
+    DT const *B = static_cast<DT *>(m->attn_heads);
+    // matrix B: output
+    // matrix B's layout: [o_dim, num_new_tokens]
+    DT *C = static_cast<DT *>(output_ptr);
+
+    m->handle.gemm_engine->gemm_internal(CUBLAS_OP_T,
+                                         CUBLAS_OP_N,
+                                         m_,
+                                         n,
+                                         k,
+                                         alpha,
+                                         A,
+                                         lda,
+                                         B,
+                                         ldb,
+                                         beta,
+                                         C,
+                                         ldc,
+                                         stream);
+  }
+  // Add final output bias
+  if (*m->final_bias && shard_id == 0) {
+    assert(false && "TODO not resolved");
+    // TODO: bias, change QKV_WEIGHT_NUM to q_heads+k_heads+v_heads
+    int parallelism = m->o_dim * num_tokens;
+    int qkv_weight_size = m->qk_dim * m->global_num_q_heads +
+                          m->qk_dim * m->global_num_q_heads +
+                          m->v_dim * m->global_num_q_heads;
+    apply_proj_bias_w<<<GET_BLOCKS(parallelism),
+                        min(CUDA_NUM_THREADS, parallelism),
+                        0,
+                        stream>>>(
+        output_ptr, bias_ptr, num_tokens, qkv_weight_size, m->o_dim);
+  }
+}
+
+template <typename DT>
+void pre_build_weight(IncMultiHeadSelfAttentionMeta const *m,
+                      GenericTensorAccessorR const weight,
+                      DataType data_type,
+                      cudaStream_t stream) {
+  // additional processing for weight uploading
+  // Note that we update weight_ptr and bias_ptr when uploading weight and
+  // bias
+  if (m->quantization_type != DT_NONE) {
+    // copy weight_ptr to quantized_weight_ptr, do compression and store in
+    // m->weight_ptr
+    cudaMemcpyAsync(m->quantized_weight_ptr,
+                    weight.get_byte_ptr(),
+                    m->quantized_weightSize,
+                    cudaMemcpyHostToDevice,
+                    stream);
+
+    if (m->quantization_type == DT_INT4) {
+      int parallelism = m->qk_dim * m->hidden_size * m->num_q_heads / 2;
+      decompress_int4_attention_weights<<<GET_BLOCKS(parallelism),
+                                          min(CUDA_NUM_THREADS, parallelism),
+                                          0,
+                                          stream>>>(
+          m->quantized_weight_ptr,
+          static_cast<DT *>(m->weight_ptr),
+          m->qk_dim,
+          m->hidden_size,
+          m->num_q_heads);
+    } else {
+      assert(m->quantization_type == DT_INT8);
+      int parallelism = m->qk_dim * m->hidden_size * m->num_q_heads;
+      decompress_int8_attention_weights<<<GET_BLOCKS(parallelism),
+                                          min(CUDA_NUM_THREADS, parallelism),
+                                          0,
+                                          stream>>>(
+          m->quantized_weight_ptr,
+          static_cast<DT *>(m->weight_ptr),
+          m->qk_dim,
+          m->hidden_size,
+          m->num_q_heads);
+    }
+  } else {
+    if (data_type == DT_FLOAT) {
+      cudaMemcpyAsync(m->weight_ptr,
+                      weight.get_float_ptr(),
+                      m->weightSize,
+                      cudaMemcpyHostToDevice,
+                      stream);
+    } else if (data_type == DT_HALF) {
+      cudaMemcpyAsync(m->weight_ptr,
+                      weight.get_half_ptr(),
+                      m->weightSize,
+                      cudaMemcpyHostToDevice,
+                      stream);
+    } else {
+      assert(false);
+    }
+  }
+}
+
+} // namespace IncMultiHeadAttention
+} // namespace Kernels
+
+using namespace Kernels::IncMultiHeadAttention;
+
+template void Kernels::IncMultiHeadAttention::pre_build_weight<float>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    GenericTensorAccessorR const weight,
+    DataType data_type,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::pre_build_weight<half>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    GenericTensorAccessorR const weight,
+    DataType data_type,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::compute_qkv<float>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    int shard_id,
+    float const *input_ptr,
+    float const *weight_ptr,
+    float *output_ptr,
+    float const *bias_ptr,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::compute_qkv<half>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    int shard_id,
+    half const *input_ptr,
+    half const *weight_ptr,
+    half *output_ptr,
+    half const *bias_ptr,
+    cudaStream_t stream);
+
+template void
+    Kernels::IncMultiHeadAttention::apply_pos_encoding_to_tokens_in_batch<
+        float>(IncMultiHeadSelfAttentionMeta const *m,
+               BatchConfig const *bc,
+               float *output_ptr,
+               cudaStream_t stream);
+
+template void
+    Kernels::IncMultiHeadAttention::apply_pos_encoding_to_tokens_in_batch<half>(
+        IncMultiHeadSelfAttentionMeta const *m,
+        BatchConfig const *bc,
+        half *output_ptr,
+        cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::update_qkv_in_batch<float>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::update_qkv_in_batch<half>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::produce_output<float>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    float *output_ptr,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::produce_output<half>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    half *output_ptr,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::compute_o_prod_bias<float>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    int shard_id,
+    float *output_ptr,
+    float const *weight_ptr,
+    float const *bias_ptr,
+    int num_tokens,
+    cudaStream_t stream);
+
+template void Kernels::IncMultiHeadAttention::compute_o_prod_bias<half>(
+    IncMultiHeadSelfAttentionMeta const *m,
+    BatchConfig const *bc,
+    int shard_id,
+    half *output_ptr,
+    half const *weight_ptr,
+    half const *bias_ptr,
+    int num_tokens,
+    cudaStream_t stream);
+}; // namespace FlexFlow

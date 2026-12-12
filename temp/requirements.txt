@@ -1,0 +1,8 @@
+# Helper/build Python packages. CUDA, cuDNN, NCCL and torch are host/runtime dependencies.
+cmake==3.27.7
+ninja==1.13.2
+numpy==1.26.4
+tokenizers==0.21.4
+transformers==4.53.0
+safetensors==0.8.0
+huggingface-hub==0.36.2

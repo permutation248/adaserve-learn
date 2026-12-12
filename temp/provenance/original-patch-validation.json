@@ -1,0 +1,10 @@
+{
+  "upstream_commit": "7f07ba2bf98c505c86dd4c1bacb6384454fa37a5",
+  "local_remote_patch_identical": true,
+  "full_patch_applies_to_clean_upstream": true,
+  "incremental_patch_applies_after_legacy_patch": true,
+  "full_patch_sha256": "5d447487cc6362bc3d27f55c6cc52309faf286347415954b4fa1e71dfb3a17e4",
+  "incremental_patch_sha256": "5b8061768bac88d51101b44cba2afcf57793c5c1f628a252cee71be424d417c7",
+  "legacy_patch_sha256": "3c06535474425000583e1f6ef96d68bc6e1f82f09d57818dcb0196b64e5f87d5",
+  "new_cuda_header_included": true
+}

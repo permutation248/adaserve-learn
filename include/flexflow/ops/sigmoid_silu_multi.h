@@ -1,0 +1,91 @@
+#pragma once
+
+#include "flexflow/inference.h"
+#include "flexflow/model.h"
+#include "flexflow/utils/memory_allocator.h"
+namespace FlexFlow {
+
+class SigmoidSiluMultiMeta;
+
+class SigmoidSiluMulti : public Op {
+public:
+  using Params = SigmoidSiluMultiParams;
+  using Input = ParallelTensor;
+  SigmoidSiluMulti(FFModel &model,
+                   Params const &params,
+                   Input const &input,
+                   char const *name = nullptr);
+  SigmoidSiluMulti(FFModel &model,
+                   LayerID const &_layer_guid,
+                   ParallelTensor const _input,
+                   int _intermediate_size,
+                   int _tensor_parallelism_degree,
+                   char const *name = nullptr);
+  void init(FFModel const &) override;
+  void init_inference(FFModel const &,
+                      std::vector<ParallelTensor> const &,
+                      std::vector<ParallelTensor> const &,
+                      MachineView const *mv = nullptr) override;
+  void forward(FFModel const &) override;
+  void backward(FFModel const &) override;
+  Legion::FutureMap inference(FFModel const &,
+                              BatchConfigFuture const &,
+                              std::vector<ParallelTensor> const &,
+                              std::vector<ParallelTensor> const &,
+                              MachineView const *mv = nullptr) override;
+  void print_layer(FFModel const &model) override {
+    assert(0);
+  }
+  static Op *
+      create_operator_from_layer(FFModel &model,
+                                 Layer const *layer,
+                                 std::vector<ParallelTensor> const &inputs);
+  void serialize(Legion::Serializer &) const override;
+  static PCG::Node deserialize(FFModel &ff,
+                               Legion::Deserializer &d,
+                               ParallelTensor inputs[],
+                               int num_inputs);
+
+  SigmoidSiluMultiParams get_params() const;
+
+  static OpMeta *init_task(Legion::Task const *task,
+                           std::vector<Legion::PhysicalRegion> const &regions,
+                           Legion::Context ctx,
+                           Legion::Runtime *runtime);
+  static void inference_task(Legion::Task const *task,
+                             std::vector<Legion::PhysicalRegion> const &regions,
+                             Legion::Context ctx,
+                             Legion::Runtime *runtime);
+  bool measure_operator_cost(Simulator *sim,
+                             MachineView const &pc,
+                             CostMetrics &cost_metrics) const override;
+  template <typename T>
+  static void inference_kernel(SigmoidSiluMultiMeta const *m,
+                               int num_elements,
+                               T const *input_ptr,
+                               T *output_ptr,
+                               ffStream_t stream);
+  static void inference_kernel_wrapper(SigmoidSiluMultiMeta const *m,
+                                       GenericTensorAccessorR const &input,
+                                       GenericTensorAccessorW const &output,
+                                       int token_size);
+
+public:
+  int intermediate_size, tensor_parallelism_degree;
+};
+
+class SigmoidSiluMultiMeta : public OpMeta {
+public:
+  SigmoidSiluMultiMeta(FFHandler handle,
+                       SigmoidSiluMulti const *ln,
+                       MemoryAllocator &gpu_mem_allocator,
+                       int _global_intermediate_size,
+                       int _intermediate_size);
+  ~SigmoidSiluMultiMeta(void);
+
+public:
+  Realm::RegionInstance reserveInst;
+  int global_intermediate_size, intermediate_size;
+};
+
+}; // namespace FlexFlow

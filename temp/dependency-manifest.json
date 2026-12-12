@@ -1,0 +1,61 @@
+{
+  "scope": "Prepared A800 native build inputs; runtime files are local and excluded from Git.",
+  "engine_upstream_commit": "7f07ba2bf98c505c86dd4c1bacb6384454fa37a5",
+  "third_party": {
+    "rapids-cmake": {
+      "url": "https://github.com/rapidsai/rapids-cmake.git",
+      "commit": "312909127cf0fe96e178f0ffa754908f58d489a3"
+    },
+    "cuco": {
+      "url": "https://github.com/NVIDIA/cuCollections.git",
+      "commit": "d3477661d771e0d6fd22259bf6dd6f8c64a7401c"
+    },
+    "fmt": {
+      "url": "https://github.com/fmtlib/fmt.git",
+      "commit": "0c9fce2ffefecfdce794e1859584e25877b7b592"
+    },
+    "rmm": {
+      "url": "https://github.com/rapidsai/rmm.git",
+      "commit": "afe0a3336397b17a96bb703e82f3b6365ee7c41e"
+    },
+    "spdlog": {
+      "url": "https://github.com/gabime/spdlog.git",
+      "commit": "27cb4c76708608465c413f6d0e6b8d99a4d84302"
+    },
+    "nvtx3": {
+      "url": "https://github.com/NVIDIA/NVTX.git",
+      "commit": "e170594ac7cf1dac584da473d4ca9301087090c1"
+    },
+    "CCCL": {
+      "url": "https://github.com/NVIDIA/cccl.git",
+      "commit": "e21d607157218540cd7c45461213fb96adf720b7"
+    },
+    "cutlass": {
+      "url": "https://github.com/NVIDIA/cutlass.git",
+      "commit": "fc9ebc645b63f3a6bc80aaefde5c063fb72110d6"
+    },
+    "CPM_0.40.0.cmake": {
+      "url": "https://github.com/cpm-cmake/CPM.cmake/releases/download/v0.40.0/CPM.cmake",
+      "sha256": "7b354f3a5976c4626c876850c93944e52c83ec59a159ae5de5be7983f0e17a2a"
+    }
+  },
+  "cuda": "12.1.105",
+  "gcc": "11.4.0",
+  "rust": "1.82.0",
+  "nccl": "2.26.2",
+  "cudnn": "8",
+  "cuda_architecture": "80",
+  "cargo_lock": "temp/Cargo.lock",
+  "submodules": [
+    " be6bf5bb26f1f1b3edf094d903544600c574ee09 deps/flashinfer (be6bf5b)",
+    "-2fe3bd994b3189899d93f1d5a881e725e046fdc2 deps/googletest",
+    " 4f8fba14066156b73f1189a2b8bd568bde5284c5 deps/json (4f8fba1)",
+    " 0d32b35542bc0e9aba5950e485b8fc3413ae664b deps/legion (0d32b35)",
+    "-2ea4ee94bfb04c886c79ccae60ac9961000fdee2 deps/nccl",
+    " c28fcf74d207fc667c4ed3dbae4c251ea551c8c1 deps/optional (c28fcf7)",
+    "-8de7772cc72daca8e947b79b83fea46214931604 deps/pybind11",
+    " b79f15d2f229849bc02425b2e4ffd7bd3db89d4c deps/raft (b79f15d)",
+    " 4f42c9fa74946d70af86671a3804b6f2433e5dac deps/tokenizers-cpp (4f42c9f)",
+    " 23cb94f027d4ef33bf48133acc2695c7e5c6f1e7 deps/variant (heads/master)"
+  ]
+}
